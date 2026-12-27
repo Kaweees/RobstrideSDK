@@ -27,13 +27,15 @@ public:
   CanBus(const CanBus &) = delete;
   CanBus & operator=(const CanBus &) = delete;
 
-  // Opens and configures the socket. Must be called before Start().
+  // Opens and configures the socket once. Repeated calls keep it open. Call before Start().
   bool Open();
   void Close();
 
   // Associates a motor with its CAN id. Must be called before Start().
   void RegisterMotor(RobstrideMotor * motor);
 
+  // Discards queued frames before starting the reader. Wait for a nonzero
+  // update timestamp before using telemetry. Throws on a failed startup drain.
   void Start();
   void Stop();
 

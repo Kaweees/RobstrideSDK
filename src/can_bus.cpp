@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <cerrno>
 #include <cstring>
+#include <system_error>
 
 namespace robstride_sdk
 {
@@ -39,6 +40,10 @@ CanBus::~CanBus()
 
 bool CanBus::Open()
 {
+  // Open is idempotent. Keep the original bound socket and epoll registration.
+  if (fd_ >= 0) {
+    return true;
+  }
   fd_ = socket(PF_CAN, SOCK_RAW, CAN_RAW);
   if (fd_ < 0) {
     return false;
@@ -111,7 +116,24 @@ void CanBus::Start()
   if (running_.exchange(true)) {
     return;
   }
-  read_thread_ = std::thread(&CanBus::ReadThreadMain, this);
+  try {
+    // Stop() leaves the socket open. Flush the backlog synchronously so that
+    // replies to commands sent after Start() returns cannot be discarded.
+    can_frame stale{};
+    for (;;) {
+      if (recv(fd_, &stale, sizeof(stale), MSG_DONTWAIT) >= 0) {continue;}
+      if (errno == EINTR) {continue;}
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {break;}
+      throw std::system_error(errno, std::generic_category(), "CAN startup drain");
+    }
+    for (const auto & entry : motors_) {
+      entry.second->state().last_update_ns.store(0, std::memory_order_release);
+    }
+    read_thread_ = std::thread(&CanBus::ReadThreadMain, this);
+  } catch (...) {
+    running_.store(false);
+    throw;
+  }
 }
 
 void CanBus::Stop()
@@ -167,7 +189,8 @@ bool CanBus::SendFrame(const can_frame & frame)
 
 void CanBus::DispatchFrame(const can_frame & frame)
 {
-  if (!(frame.can_id & CAN_EFF_FLAG)) {
+  // An RTR request specifies the requested length but carries no measurement.
+  if (!(frame.can_id & CAN_EFF_FLAG) || (frame.can_id & (CAN_RTR_FLAG | CAN_ERR_FLAG))) {
     return;
   }
   const uint32_t can_id = frame.can_id & CAN_EFF_MASK;
@@ -175,15 +198,18 @@ void CanBus::DispatchFrame(const can_frame & frame)
 
   uint8_t source_motor_id;
   if (parsed.comm_type == COMM_MOTOR_FEEDBACK) {
+    if (frame.can_dlc != CAN_MAX_DLEN) {return;}
     source_motor_id = static_cast<uint8_t>(parsed.data_area_2 & 0xFF);
   } else if (parsed.comm_type == COMM_FAULT_FEEDBACK) {
+    // Some devices only send the fault word, without the warning word.
+    if (frame.can_dlc != 4 && frame.can_dlc != CAN_MAX_DLEN) {return;}
     source_motor_id = static_cast<uint8_t>((parsed.data_area_2 >> 8) & 0xFF);
   } else {
     return;
   }
 
   const auto it = motors_.find(source_motor_id);
-  if (it == motors_.end()) {
+  if (it == motors_.end() || parsed.dest_id != it->second->master_id()) {
     return;
   }
   it->second->HandleFrame(parsed.comm_type, parsed.data_area_2, frame.data, frame.can_dlc);
@@ -214,7 +240,9 @@ void CanBus::ReadThreadMain()
         break;
       }
       for (int i = 0; i < n; ++i) {
-        DispatchFrame(frame_buf[i]);
+        if (msgs[i].msg_len == sizeof(can_frame)) {
+          DispatchFrame(frame_buf[i]);
+        }
       }
       if (n < kMaxBatch) {
         break;

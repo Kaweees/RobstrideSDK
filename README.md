@@ -41,11 +41,27 @@ include/robstride_sdk/
                            pack/parse.
   robstride_motor.hpp      RobstrideMotor: frame encoders (motion command, enable/disable,
                            set-zero, parameter read/write) and the HandleFrame() decoder.
-                           MotorState: the lock-free telemetry snapshot.
+                           MotorState: independent atomic fields. MotorSnapshot: a coherent copy.
   can_bus.hpp              CanBus: one SocketCAN interface, epoll read thread, batched I/O.
 src/
   can_bus.cpp              CanBus implementation.
 ```
+
+### Reading a coherent sample
+
+Use `TryReadSnapshot` whenever a calculation depends on multiple fields. A
+single attempt returns false if the CAN thread updates the sample during
+the copy. The previous output stays unchanged. The caller can retry on its
+next cycle without spinning.
+
+A successful snapshot can still contain old position and velocity values.
+A Type-21 fault report updates `last_update_ns` without updating those
+fields. Track the arrival of complete Type-2 frames separately when checking
+the age of motion feedback.
+
+The underlying `state()` fields remain available for single-value reads.
+Reading several atomics separately can combine values from different frames.
+Only the CAN read thread should call `HandleFrame()` or write decoded fields.
 
 ## 4. Control modes
 
@@ -75,7 +91,7 @@ Position feedback loops within ±4π rather than reporting a continuous angle. A
 
 `UnwrapPosition()` reconstructs a continuous value by watching for an implausibly large frame-to-frame delta and folding it into an accumulated offset. Two things reset that offset to a fresh baseline:
 
-- **A gap of more than 1 s since the last frame from that motor.** A power cycle or downed bus may have reset the motor's own position framing with nothing linking it to the pre-gap value, so carrying the old offset across would produce exactly the phantom jump this exists to prevent. Automatic.
+- **A gap of more than 1 s since the last complete Type-2 position sample from that motor.** A power cycle or downed bus may have reset the motor's own position framing with nothing linking it to the pre-gap value, so carrying the old offset across would produce exactly the phantom jump this exists to prevent. Automatic.
 - **`ResetPositionTracking()`**, called after a set-zero command, since recalibrating the mechanical zero relabels the raw position the same way a physical wrap would.
 
 Joints that stay within roughly ±π of zero never reach the boundary. This matters for continuously-rotating joints.
